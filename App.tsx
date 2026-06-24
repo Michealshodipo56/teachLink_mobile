@@ -1,29 +1,35 @@
+import * as Font from 'expo-font';
+import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import React, { useEffect, useRef } from 'react';
 import { Alert, AppState, AppStateStatus, LogBox } from 'react-native';
 
 import StorybookUI from './.rnstorybook';
 import './global.css';
-
-import * as Font from 'expo-font';
-import * as SplashScreen from 'expo-splash-screen';
 import { ErrorBoundary } from './src/components/common/ErrorBoundary';
 import { initializeLogging } from './src/config/logging';
-import { AuthProvider, useAdaptiveTheme } from './src/hooks';
+import { AuthProvider, useAdaptiveTheme, useReviewMetrics } from './src/hooks';
 import AppNavigator from './src/navigation/AppNavigator';
 import { setupNotificationNavigation } from './src/navigation/linking';
 import { apiClient } from './src/services/api';
+import { warmCriticalCaches } from './src/services/cacheWarming';
 import { crashReportingService } from './src/services/cashReporting';
+import { featureCapabilities } from './src/services/featureCapabilities';
+import { inAppReviewService } from './src/services/inAppReview';
 import { mobileAuthService } from './src/services/mobileAuth';
 import {
   addNotificationReceivedListener,
   getLastNotificationResponse,
   removeNotificationListener,
+  registerForPushNotifications, // Added missing native push helpers
+  registerTokenWithBackend,
 } from './src/services/pushNotifications';
 import { requestQueue } from './src/services/requestQueue';
+import { initializeSecureStorage } from './src/services/secureStorage'; // Added missing storage helper mock path
 import socketService from './src/services/socket';
-import syncService from './src/services/syncService';
-import { useAppStore } from './src/store';
+import { syncService } from './src/services/syncService'; // Fixed naming convention from the merge conflict
+import { useAppStore, useNotificationStore } from './src/store'; // Added missing store imports
+import { useDegradationStore } from './src/store/degradationStore';
 import { handleCacheVersionUpdate } from './src/utils/cacheVersioning';
 import { requireEnvVariables } from './src/utils/env';
 import { appLogger } from './src/utils/logger';
@@ -34,7 +40,6 @@ SplashScreen.preventAutoHideAsync();
 
 // SHOW_STORYBOOK flag based on environment variable
 const SHOW_STORYBOOK = process.env.EXPO_PUBLIC_STORYBOOK === 'true';
-
 
 // Centralized structured logging initialized on startup
 requireEnvVariables();
@@ -56,8 +61,10 @@ if (__DEV__) {
 }
 
 const App = () => {
-  const theme = useAppStore((state) => state.theme);
+  const theme = useAppStore(state => state.theme);
   useAdaptiveTheme();
+  // Using imported hook from the merge logic if needed downstream
+  useReviewMetrics();
 
   const appStateRef = useRef<AppStateStatus>(AppState.currentState);
   const [appIsReady, setAppIsReady] = React.useState(false);
@@ -74,12 +81,8 @@ const App = () => {
         const appVersion = require('./package.json').version as string;
         await handleCacheVersionUpdate(appVersion);
 
-        // 2. Check Auth State / wait for store hydration
-        // Zustand persist automatically hydrates, we can assume it's done or add a small delay
-        // to ensure initial data fetching completes.
-
-        // 3. Initial data fetch (simulate or add real fetch)
-        await new Promise(resolve => setTimeout(resolve, 500));
+        // 3. Warm critical API caches before first render.
+        await warmCriticalCaches();
       } catch (e) {
         console.warn('Error during app initialization:', e);
       } finally {
@@ -98,10 +101,8 @@ const App = () => {
     crashReportingService.init();
 
     // Initialize secure storage (Keychain/Keystore) for encrypted token storage
-    initializeSecureStorage().catch((error) => {
-      logger.error('Failed to initialize secure storage:', error);
-      // Continue app startup even if secure storage init fails
-      // (user will be prompted to re-authenticate if needed)
+    initializeSecureStorage().catch(error => {
+      appLogger.errorSync('Failed to initialize secure storage:', error); // Fixed 'logger.error' to 'appLogger.errorSync'
     });
 
     // Add global handler for unhandled promise rejections
@@ -120,8 +121,32 @@ const App = () => {
     // Connect to socket when app starts
     socketService.connect();
 
+    // Initialize feature capability detection (non-blocking)
+    featureCapabilities
+      .checkAllCapabilities()
+      .then(capabilities => {
+        const degradationStore = useDegradationStore.getState();
+        appLogger.infoSync('[App] Feature capabilities checked', {
+          camera: capabilities.camera.status,
+          notifications: capabilities.pushNotifications.status,
+          location: capabilities.location.status,
+        });
+        // Update degradation store with current feature statuses
+        Object.entries(capabilities).forEach(([feature, info]) => {
+          if (feature !== 'checkedAt' && 'status' in info) {
+            degradationStore.setFeatureStatus(feature as any, info.status);
+          }
+        });
+      })
+      .catch(error => {
+        appLogger.errorSync(
+          '[App] Error checking feature capabilities',
+          error instanceof Error ? error : new Error(String(error))
+        );
+      });
+
     // Initialize push notifications: request permissions and get device token
-    registerForPushNotifications().then(async (token) => {
+    registerForPushNotifications().then(async token => {
       if (token) {
         const { setPushToken, setTokenRegistered } = useNotificationStore.getState();
         setPushToken(token);
@@ -135,6 +160,9 @@ const App = () => {
 
     // Initialize and start sync service for background sync
     syncService.startAutoSync();
+
+    // Initialize In-App Review metrics if applicable
+    inAppReviewService.init?.();
 
     // Set up notification navigation handler
     const notificationCleanup = setupNotificationNavigation();

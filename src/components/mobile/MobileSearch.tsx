@@ -1,14 +1,6 @@
 import { AlertCircle, Search, SlidersHorizontal } from 'lucide-react-native';
 import React, { useCallback, useMemo, useState } from 'react';
-import {
-  FlatList,
-  KeyboardAvoidingView,
-  Platform,
-  StyleSheet,
-  TextInput,
-  TouchableOpacity,
-  View,
-} from 'react-native';
+import { FlatList, Platform, StyleSheet, TextInput, TouchableOpacity, View } from 'react-native';
 
 import { FilterField, FilterSheet, FilterValues } from './FilterSheet';
 import { SearchHistory } from './SearchHistory';
@@ -16,12 +8,14 @@ import { SearchResultCard, SearchResultItem } from './SearchResultCard';
 import { VoiceSearch } from './VoiceSearch';
 import { sampleCourse } from '../../data/sampleCourse';
 import { useAnalytics, useDebounce, useDynamicFontSize, useMemoryMonitor } from '../../hooks';
+import { usePrefetchImages } from '../../hooks/usePrefetchImages';
 import { Course } from '../../types/course';
 import { addToSearchHistory } from '../../utils/searchHistory';
 import { AnalyticsEvent } from '../../utils/trackingEvents';
 import { buildTrie, Trie } from '../../utils/trie';
 import { validateSearchQuery } from '../../utils/validation';
 import { AppText as Text } from '../common/AppText';
+import { DelegatedKeyboardAvoidingView } from '../common/DelegatedKeyboardAvoidingView';
 
 const DEFAULT_FILTERS: FilterField[] = [
   {
@@ -96,6 +90,7 @@ function courseToSearchResult(course: Course): SearchResultItem {
     category: course.category,
     level: course.level,
     duration: course.totalDuration,
+    thumbnail: course.thumbnail,
   };
 }
 
@@ -123,6 +118,21 @@ export interface MobileSearchProps {
   placeholder?: string;
 }
 
+const SuggestionItem = memo(function SuggestionItem({
+  suggestion,
+  onPress,
+}: {
+  suggestion: string;
+  onPress: () => void;
+}) {
+  return (
+    <TouchableOpacity style={styles.suggestItem} onPress={onPress}>
+      <Search size={16} color="#9CA3AF" />
+      <Text style={styles.suggestText}>{suggestion}</Text>
+    </TouchableOpacity>
+  );
+});
+
 export const MobileSearch = ({
   onResultPress,
   placeholder = 'Search courses...',
@@ -134,12 +144,18 @@ export const MobileSearch = ({
   const [filterValues, setFilterValues] = useState<FilterValues>({});
   const [results, setResults] = useState<SearchResultItem[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
+  const [, setIsSearching] = useState(false);
+  const searchAbortRef = React.useRef<AbortController | null>(null);
   const fontSizeScale = useDynamicFontSize() as { scale?: (value: number) => number };
   const scale =
     typeof fontSizeScale.scale === 'function' ? fontSizeScale.scale : (value: number) => value;
   const { trackEvent } = useAnalytics();
 
   useMemoryMonitor({ componentId: 'MobileSearch', itemCount: results.length });
+
+  // Prefetch thumbnails for visible search results during idle time
+  const resultThumbnails = useMemo(() => results.map(r => r.thumbnail ?? null), [results]);
+  usePrefetchImages(resultThumbnails, { auto: true, limit: 10 });
 
   const debouncedQuery = useDebounce(query, 300);
 
@@ -177,13 +193,38 @@ export const MobileSearch = ({
     [filterValues, trackEvent]
   );
 
+  const handleResultPress = useCallback(
+    (item: SearchResultItem) => onResultPress?.(item),
+    [onResultPress]
+  );
+
   React.useEffect(() => {
     const trimmed = debouncedQuery.trim();
+
+    // cancel any in-flight search work (network requests in real implementation)
+    searchAbortRef.current?.abort();
+    searchAbortRef.current = null;
+
     if (trimmed) {
-      performSearch(trimmed);
+      const controller = new AbortController();
+      searchAbortRef.current = controller;
+      setIsSearching(true);
+
+      // performSearch is currently synchronous/local (sampleCourse),
+      // but we keep the cancellation pattern to prevent rapid re-renders.
+      try {
+        if (!controller.signal.aborted) {
+          performSearch(trimmed);
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setIsSearching(false);
+        }
+      }
     } else {
-      setResults(prev => (prev.length === 0 ? prev : []));
-      setHasSearched(prev => (prev ? false : prev));
+      setIsSearching(false);
+      setResults((prev: SearchResultItem[]) => (prev.length === 0 ? prev : []));
+      setHasSearched((prev: boolean) => (prev ? false : prev));
     }
   }, [debouncedQuery, performSearch]);
 
@@ -225,7 +266,7 @@ export const MobileSearch = ({
   const showResults = hasSearched;
 
   return (
-    <KeyboardAvoidingView
+    <DelegatedKeyboardAvoidingView
       style={styles.container}
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       keyboardVerticalOffset={Platform.OS === 'ios' ? 90 : 0}
@@ -238,7 +279,7 @@ export const MobileSearch = ({
             placeholder={placeholder}
             placeholderTextColor="#9CA3AF"
             value={query}
-            onChangeText={text => {
+            onChangeText={(text: string) => {
               setQuery(text);
               setQueryError(null);
             }}
@@ -282,6 +323,8 @@ export const MobileSearch = ({
         <View style={styles.suggestSection}>
           <Text style={styles.suggestLabel}>Suggestions</Text>
           {suggestions.map(s => (
+            <SuggestionItem key={s} suggestion={s} onPress={() => handleSelectSuggestion(s)} />
+          {suggestions.map((s: string) => (
             <TouchableOpacity
               key={s}
               style={styles.suggestItem}
@@ -305,8 +348,11 @@ export const MobileSearch = ({
             data={results}
             keyExtractor={item => item.id}
             renderItem={({ item }) => (
+              <SearchResultCard item={item} onPress={() => handleResultPress(item)} />
+            renderItem={({ item }: { item: SearchResultItem }) => (
               <SearchResultCard item={item} onPress={() => onResultPress?.(item)} />
             )}
+            removeClippedSubviews
             contentContainerStyle={styles.resultsList}
             ListEmptyComponent={
               <Text style={styles.emptyText}>Try a different query or adjust filters.</Text>
@@ -323,7 +369,7 @@ export const MobileSearch = ({
         onApply={handleApplyFilters}
         onReset={() => setFilterValues({})}
       />
-    </KeyboardAvoidingView>
+    </DelegatedKeyboardAvoidingView>
   );
 };
 
